@@ -1,0 +1,18 @@
+[
+  {"id": "price-exact", "question": "What is the price of the M8 x 30 hex bolt from Acme?",
+   "expect": ["12.50"], "sources": ["acme_fasteners_pricelist_2026.pdf"]},
+  {"id": "cheapest", "question": "Who sells the M8 x 30 hex bolt cheapest?",
+   "expect": ["Bolt Brothers", "11.20"], "sources": ["bolt_brothers_quote_q4.pdf"]},
+  {"id": "moq", "question": "What is the minimum order quantity for KX-220 bearings?",
+   "expect": ["50"], "sources": ["acme_bearings_addendum.pdf"]},
+  {"id": "page-2", "question": "What does a nyloc nut M8 cost from Acme Fasteners?",
+   "expect": ["4.20"], "sources": ["acme_fasteners_pricelist_2026.pdf"]},
+  {"id": "spec-torque", "question": "What is the rated torque of the SD200 servo drive?",
+   "expect": ["6.4 Nm"], "sources": ["nordic_sd200_servo_drive.pdf"]},
+  {"id": "spec-force", "question": "How much gripping force does the GX40 gripper have?",
+   "expect": ["400 N"], "sources": ["nordic_gx40_gripper.pdf"]},
+  {"id": "spec-note", "question": "Does the SD200 need a braking resistor?",
+   "expect": ["braking resistor"], "sources": ["nordic_sd200_servo_drive.pdf"]},
+  {"id": "absent", "question": "What is the price of a titanium flux capacitor?",
+   "expect_not_found": true}
+]
