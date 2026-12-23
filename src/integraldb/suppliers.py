@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 import re
-import unicodedata
+
+from .text import fold
 
 LEGAL_WORDS = {
     "ltd", "limited", "pvt", "private", "inc", "incorporated", "llc", "llp", "gmbh", "co", "company",
@@ -12,8 +13,8 @@ LEGAL_WORDS = {
 
 
 def supplier_key(name: str) -> str:
-    s = unicodedata.normalize("NFKD", name).encode("ascii", "ignore").decode().lower()
-    s = s.replace("&", " and ")
-    words = re.findall(r"[a-z0-9]+", s)
+    s = fold(name).replace("&", " and ")
+    s = re.sub(r"\b(?:[^\W\d_]\.){2,}(?:[^\W\d_]\b)?", lambda m: m.group(0).replace(".", ""), s)     # S.r.l. -> srl
+    words = re.findall(r"[^\W_]+", s)       # any script: dropping non-Latin letters would merge unrelated suppliers
     core = [w for w in words if w not in LEGAL_WORDS]
     return " ".join(core or words)

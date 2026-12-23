@@ -1,3 +1,4 @@
+import os
 import shutil
 
 import pytest
@@ -8,6 +9,15 @@ from integraldb.ingest import sync
 from integraldb.providers import FakeProvider
 from integraldb.sources import FolderSource
 from integraldb.store import Store
+
+
+@pytest.fixture(autouse=True)
+def clean_environment(monkeypatch, tmp_path):
+    """The developer's own settings (and .env, read from the working directory) must not reach a test."""
+    for name in list(os.environ):
+        if name.startswith(("OLLAMA_", "INTEGRALDB_")):
+            monkeypatch.delenv(name)
+    monkeypatch.chdir(tmp_path)
 
 
 @pytest.fixture(scope="session")
@@ -25,8 +35,7 @@ def docs(tmp_path, demo_docs_master):
 
 @pytest.fixture
 def settings(tmp_path):
-    return Settings(_env_file=None, INTEGRALDB_DATA_DIR=tmp_path / "data", INTEGRALDB_PROVIDER="fake",
-                    OPENAI_API_KEY=None)
+    return Settings(_env_file=None, INTEGRALDB_DATA_DIR=tmp_path / "data", INTEGRALDB_PROVIDER="fake")
 
 
 @pytest.fixture

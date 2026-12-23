@@ -1,8 +1,9 @@
-"""LLM providers: OpenAI for real use, and a deterministic offline fake for tests and the free demo.
+"""What the app needs from a model, and a deterministic offline fake for tests and the demo.
+The real provider is a local Ollama server (ollama.py).
 
 The fake is a test double, not a model: it parses the synthetic demo documents with regular
 expressions and embeds with hashed bag-of-words. It proves the plumbing (sync, storage, search,
-citations), not extraction or answer quality. Quality is measured with `integraldb eval --provider openai`.
+citations), not extraction or answer quality. Quality is measured with `integraldb eval --provider ollama`.
 """
 
 from __future__ import annotations
@@ -17,7 +18,7 @@ from pydantic import BaseModel, Field
 
 from .config import Settings
 
-# ---------------- extraction schema (also the structured-output schema sent to OpenAI) ----------------
+# ---------------- extraction schema (also the JSON schema the model must follow) ------------
 
 
 class Spec(BaseModel):
@@ -50,89 +51,43 @@ class Extraction(BaseModel):
     line_items: list[LineItem]
 
 
-EXTRACTION_INSTRUCTIONS = """You extract procurement data from supplier documents.
-- Every priced row in a price list or quotation is one line_item. Copy SKUs and prices exactly as printed;
-  never convert currencies or compute prices. Use null when a value is not printed.
-- Products are items described with specifications (spec sheets, catalogues): put each specification
-  as name/value pairs, values with units as printed.
-- Pages are marked "=== PAGE n ===". Set page to the page the row or product appears on.
-- supplier_name is the company issuing the document, not the customer.
-Only use what is in the text."""
-
-ANSWER_INSTRUCTIONS = """You are a sourcing assistant answering from a supplier knowledge base.
-Use ONLY the numbered sources given. After every fact, cite its source like [S3]. Quote prices, units,
-currencies and part numbers exactly; never convert currencies or invent prices. If the sources do not
-answer the question, say "Not found in the indexed documents." and stop. When comparing suppliers, say
-which source each price comes from. Be brief."""
+class ProviderError(RuntimeError):
+    """The model call failed; the message says what to do about it."""
 
 
-class ExtractionError(RuntimeError):
+class ProviderUnavailable(ProviderError):
+    """Nothing can work until the user fixes something (server down, model not pulled). Not a document's fault."""
+
+
+class ExtractionError(ProviderError):
     pass
+
+
+class OutputError(ExtractionError):
+    """The input or the reply didn't fit, or the reply wasn't valid: a smaller piece of the document may work."""
 
 
 class Provider(Protocol):
     name: str
     embedding_id: str
 
-    def extract(self, pages: list[tuple[int, str]], folder_hint: str) -> Extraction: ...
-    def embed(self, texts: list[str]) -> np.ndarray: ...
+    min_similarity: float      # cosine; only used for chunks sharing no word with the question
+
+    def check(self) -> None: ...      # raise ProviderUnavailable if a model can't be used, before hours of work
+    def extract(self, pages: list[tuple[int, str]], folder_hint: str, header: str = "") -> Extraction: ...
+    def embed_documents(self, texts: list[str], title: str = "") -> np.ndarray: ...
+    def embed_query(self, text: str) -> np.ndarray: ...
+    def context_budget(self, question: str) -> int | None: ...     # tokens of sources that fit; None = no limit
     def answer(self, question: str, context: str) -> str: ...
 
 
-def _paged_text(pages: list[tuple[int, str]]) -> str:
+def paged_text(pages: list[tuple[int, str]]) -> str:
     return "\n".join(f"=== PAGE {n} ===\n{t}" for n, t in pages)
 
 
-def _normalise(mat: np.ndarray) -> np.ndarray:
+def normalise(mat: np.ndarray) -> np.ndarray:
     norms = np.linalg.norm(mat, axis=1, keepdims=True)
     return (mat / np.where(norms == 0, 1, norms)).astype(np.float32)
-
-
-# ---------------- OpenAI ----------------
-
-
-class OpenAIProvider:
-    name = "openai"
-    EMBED_BATCH = 96
-    min_similarity = 0.55     # cosine; only used for chunks sharing no word with the question
-
-    def __init__(self, settings: Settings, client=None) -> None:
-        if client is None:
-            if not settings.openai_api_key:
-                raise RuntimeError("OPENAI_API_KEY is not set (or use INTEGRALDB_PROVIDER=fake for the offline demo)")
-            from openai import OpenAI
-
-            client = OpenAI(api_key=settings.openai_api_key, max_retries=4, timeout=180)
-        self.client = client
-        self.model = settings.generation_model
-        self.embedding_model = settings.embedding_model
-        self.embedding_id = f"openai:{settings.embedding_model}"
-
-    def extract(self, pages: list[tuple[int, str]], folder_hint: str) -> Extraction:
-        resp = self.client.responses.parse(
-            model=self.model,
-            instructions=EXTRACTION_INSTRUCTIONS,
-            input=f"Document folder: {folder_hint or 'unknown'}\n\n{_paged_text(pages)}",
-            text_format=Extraction,
-        )
-        parsed = getattr(resp, "output_parsed", None)
-        if parsed is None:
-            detail = getattr(resp, "incomplete_details", None) or getattr(resp, "status", "no parsed output")
-            raise ExtractionError(f"model returned no structured output ({detail})")
-        return parsed
-
-    def embed(self, texts: list[str]) -> np.ndarray:
-        out: list[list[float]] = []
-        for i in range(0, len(texts), self.EMBED_BATCH):    # one request per batch, not per chunk
-            resp = self.client.embeddings.create(model=self.embedding_model, input=texts[i:i + self.EMBED_BATCH])
-            out.extend(d.embedding for d in sorted(resp.data, key=lambda d: d.index))
-        return _normalise(np.asarray(out, dtype=np.float32)) if out else np.zeros((0, 1), np.float32)
-
-    def answer(self, question: str, context: str) -> str:
-        resp = self.client.responses.create(
-            model=self.model, instructions=ANSWER_INSTRUCTIONS,
-            input=f"Question: {question}\n\nSources:\n{context}")
-        return (getattr(resp, "output_text", "") or "").strip()
 
 
 # ---------------- offline fake ----------------
@@ -153,9 +108,12 @@ class FakeProvider:
         self.fail_on = fail_on     # tests: raise when a document contains this text
         self.calls = Counter()
 
-    def extract(self, pages: list[tuple[int, str]], folder_hint: str) -> Extraction:
+    def check(self) -> None:
+        pass
+
+    def extract(self, pages: list[tuple[int, str]], folder_hint: str, header: str = "") -> Extraction:
         self.calls["extract"] += 1
-        text = _paged_text(pages)
+        text = paged_text(pages)
         if self.fail_on and self.fail_on in text:
             raise ExtractionError("simulated provider failure")
         supplier = None
@@ -179,14 +137,20 @@ class FakeProvider:
         kind = "price_list" if items else ("spec_sheet" if products else "other")
         return Extraction(supplier_name=supplier, document_type=kind, products=products, line_items=items)
 
-    def embed(self, texts: list[str]) -> np.ndarray:
+    def embed_query(self, text: str) -> np.ndarray:
+        return self.embed_documents([text])[0]
+
+    def context_budget(self, question: str) -> int | None:
+        return None
+
+    def embed_documents(self, texts: list[str], title: str = "") -> np.ndarray:
         self.calls["embed"] += 1
         mat = np.zeros((len(texts), self.DIM), dtype=np.float32)
         for i, t in enumerate(texts):
             for tok in TOKEN.findall(t.lower()):
                 h = int.from_bytes(hashlib.blake2b(tok.encode(), digest_size=4).digest(), "little")
                 mat[i, h % self.DIM] += 1.0
-        return _normalise(np.log1p(mat))
+        return normalise(np.log1p(mat))
 
     def answer(self, question: str, context: str) -> str:
         """Deterministic: restates the first sources with their citations (no reasoning)."""
@@ -203,6 +167,8 @@ def make_provider(settings: Settings, name: str | None = None) -> Provider:
     name = name or settings.provider
     if name == "fake":
         return FakeProvider()
-    if name == "openai":
-        return OpenAIProvider(settings)
-    raise ValueError(f"unknown provider {name!r}")
+    if name == "ollama":
+        from .ollama import OllamaProvider
+
+        return OllamaProvider(settings)
+    raise ValueError(f"unknown provider {name!r}: use ollama or fake")

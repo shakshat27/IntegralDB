@@ -14,6 +14,7 @@ from typing import Any, Iterable
 import numpy as np
 
 from .suppliers import supplier_key
+from .text import match_keys
 
 SCHEMA = """
 PRAGMA foreign_keys = ON;
@@ -33,6 +34,7 @@ CREATE TABLE IF NOT EXISTS documents (
   attempts INTEGER NOT NULL DEFAULT 0,
   pages INTEGER,
   ingested_at TEXT,
+  note TEXT,                       -- what a person should know about a document that was indexed
   UNIQUE (source, source_id)
 );
 CREATE TABLE IF NOT EXISTS suppliers (
@@ -86,6 +88,15 @@ class EmbeddingMismatch(RuntimeError):
     pass
 
 
+def attention(doc: dict) -> str | None:
+    """What the user should know or do about a document, if anything."""
+    if doc["status"] == "needs_ocr":
+        return doc["error"] or "no text layer (scanned); OCR it first to make it searchable"
+    if doc["status"] == "pending":
+        return doc["error"] or "not processed yet; run sync again"
+    return "; ".join(filter(None, (doc["error"], doc["note"]))) or None
+
+
 @dataclass
 class DocContent:
     """What one document contributes; replaced as a whole when the document changes."""
@@ -104,6 +115,8 @@ class Store:
         self.db = sqlite3.connect(str(path), check_same_thread=False)
         self.db.row_factory = sqlite3.Row
         self.db.executescript(SCHEMA)
+        if "note" not in {r["name"] for r in self.db.execute("PRAGMA table_info(documents)")}:
+            self.db.execute("ALTER TABLE documents ADD COLUMN note TEXT")      # database from an earlier version
         self.lock = threading.RLock()
         self._matrix: tuple[tuple, np.ndarray, np.ndarray] | None = None   # (cache key, ids, vectors)
         self.version = 0
@@ -117,19 +130,14 @@ class Store:
         row = self.db.execute("SELECT v FROM meta WHERE k=?", (k,)).fetchone()
         return row[0] if row else None
 
-    def set_meta(self, k: str, v: str) -> None:
-        with self.lock, self.db:
-            self.db.execute("INSERT INTO meta(k,v) VALUES (?,?) ON CONFLICT(k) DO UPDATE SET v=excluded.v", (k, v))
-
     def check_embedding_model(self, model_id: str) -> None:
         """Vectors from different embedding models can't be compared: refuse to mix them."""
         have = self.get_meta("embedding_model")
-        if have is None:
-            self.set_meta("embedding_model", model_id)
-        elif have != model_id:
+        # recorded together with the first vectors (replace_content), so a sync that fails pins nothing
+        if have and have != model_id and self.db.execute("SELECT 1 FROM chunks LIMIT 1").fetchone():
             raise EmbeddingMismatch(
                 f"this database was built with embeddings from {have!r}, but the provider uses {model_id!r}. "
-                "Use the same provider/model, or rebuild with `integraldb reindex`.")
+                "Set the same provider and embedding model again, or run `integraldb reindex` and then `integraldb sync`.")
 
     # ---------------- documents ----------------
 
@@ -163,7 +171,7 @@ class Store:
             self.db.execute("DELETE FROM documents WHERE id=?", (doc_id,))
             self.version += 1
 
-    def replace_content(self, doc_id: int, content: DocContent, **doc_fields: Any) -> None:
+    def replace_content(self, doc_id: int, content: DocContent, embedding_id: str, **doc_fields: Any) -> None:
         """Swap a document's products, line items and chunks in one transaction: a failure leaves the
         previous version intact instead of a half-written one."""
         emb = content.embeddings
@@ -173,6 +181,8 @@ class Store:
             supplier_id = self._supplier_id(content.supplier) if content.supplier else None
             for table in ("products", "line_items", "chunks"):
                 self.db.execute(f"DELETE FROM {table} WHERE document_id=?", (doc_id,))
+            if content.chunks:
+                self.check_embedding_model(embedding_id)      # before the new vectors go in
             for p in content.products:
                 self.db.execute(
                     "INSERT INTO products(document_id,supplier_id,name,category,specs,highlights,page) VALUES (?,?,?,?,?,?,?)",
@@ -188,6 +198,13 @@ class Store:
                 vec = np.asarray(emb[i], dtype=np.float32)
                 self.db.execute("INSERT INTO chunks(document_id,page,ord,text,embedding) VALUES (?,?,?,?,?)",
                                 (doc_id, page, i, text, vec.tobytes()))
+            if content.chunks:
+                size = self.db.execute("SELECT min(length(embedding)), max(length(embedding)) FROM chunks").fetchone()
+                if size[0] != size[1]:
+                    raise EmbeddingMismatch(f"{embedding_id!r} now returns {size[1] // 4} or {size[0] // 4} dimensions: "
+                                            "the model changed under the same name. Run `integraldb reindex`.")
+                self.db.execute("INSERT INTO meta(k,v) VALUES ('embedding_model',?) "
+                                "ON CONFLICT(k) DO UPDATE SET v=excluded.v", (embedding_id,))
             if doc_fields:
                 sets = ",".join(f"{k}=?" for k in doc_fields)
                 self.db.execute(f"UPDATE documents SET {sets} WHERE id=?", (*doc_fields.values(), doc_id))
@@ -228,7 +245,10 @@ class Store:
         ids = list(ids)
         if not ids:
             return {}
-        q = f"""SELECT c.id, c.page, c.text, d.name AS file, d.folder, d.id AS document_id
+        q = f"""SELECT c.id, c.page, c.text, d.name AS file, d.folder, d.id AS document_id,
+                  (SELECT s.name FROM suppliers s WHERE s.id = coalesce(
+                     (SELECT supplier_id FROM line_items WHERE document_id=d.id LIMIT 1),
+                     (SELECT supplier_id FROM products WHERE document_id=d.id LIMIT 1))) AS supplier
                 FROM chunks c JOIN documents d ON d.id=c.document_id WHERE c.id IN ({','.join('?' * len(ids))})"""
         return {r["id"]: dict(r) for r in self.db.execute(q, ids)}
 
@@ -239,20 +259,17 @@ class Store:
                                (match, limit)).fetchall()
         return [(int(r[0]), float(r[1])) for r in rows]
 
-    def item_rows(self, ids: Iterable[int]) -> list[dict]:
-        ids = list(ids)
-        if not ids:
-            return []
+    def item_rows(self, match: str | None = None) -> list[dict]:
+        """Price rows matching an FTS query, or all of them. Not limited: the cheapest may be any of them."""
         q = f"""SELECT i.*, s.name AS supplier, s.key AS supplier_key, d.name AS file, d.folder
                 FROM line_items i JOIN documents d ON d.id=i.document_id LEFT JOIN suppliers s ON s.id=i.supplier_id
-                WHERE i.id IN ({','.join('?' * len(ids))})"""
-        return [dict(r) for r in self.db.execute(q, ids)]
+                {"WHERE i.id IN (SELECT rowid FROM items_fts WHERE items_fts MATCH ?)" if match else ""} ORDER BY i.id"""
+        return [dict(r) for r in self.db.execute(q, (match,) if match else ())]
 
     def item_vocabulary(self) -> set[str]:
-        import re
         words: set[str] = set()
         for (d,) in self.db.execute("SELECT description FROM line_items"):
-            words.update(re.findall(r"[a-z0-9]+", d.lower()))
+            words |= match_keys(d)
         return words
 
     def products_for(self, doc_ids: Iterable[int]) -> list[dict]:
@@ -267,6 +284,13 @@ class Store:
             d["specs"], d["highlights"] = json.loads(d["specs"]), json.loads(d["highlights"])
             out.append(d)
         return out
+
+    def clear(self) -> None:
+        """Forget everything that was indexed; the next sync rebuilds it."""
+        with self.lock, self.db:
+            for table in ("documents", "suppliers", "meta"):
+                self.db.execute(f"DELETE FROM {table}")
+            self.version += 1
 
     def stats(self) -> dict[str, Any]:
         by_status = {r[0]: r[1] for r in self.db.execute("SELECT status, count(*) FROM documents GROUP BY status")}

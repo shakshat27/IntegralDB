@@ -11,14 +11,36 @@ from typing import Optional
 import typer
 
 from .config import Settings
+from .ingest import EmptySource
 from .ingest import sync as run_sync
-from .providers import make_provider
+from .providers import ProviderError, make_provider
+from .qa import ask as answer_question
 from .sources import DriveSource, FolderSource
-from .store import Store
+from .store import EmbeddingMismatch, Store, attention
 
-app = typer.Typer(help="Supplier knowledge base: sync documents, ask sourcing questions with citations.",
+
+class _Cli(typer.core.TyperGroup):
+    """Problems the user can fix are one red line and exit code 1, not a traceback."""
+
+    def invoke(self, ctx):
+        try:
+            return super().invoke(ctx)
+        except (ProviderError, EmbeddingMismatch, EmptySource, FileNotFoundError, ValueError) as exc:
+            typer.secho(f"error: {exc}", fg="red", err=True)
+            raise typer.Exit(1) from exc
+
+
+app = typer.Typer(cls=_Cli, help="Supplier knowledge base: sync documents, ask sourcing questions with citations.",
                   no_args_is_help=True, add_completion=False)
-ProviderOpt = typer.Option(None, "--provider", "-p", help="openai or fake (default: INTEGRALDB_PROVIDER)")
+ProviderOpt = typer.Option(None, "--provider", "-p", help="ollama or fake (default: INTEGRALDB_PROVIDER)")
+
+
+@app.callback()
+def main() -> None:
+    # supplier documents contain characters (rupee sign, CJK) that a redirected Windows console can't encode
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(errors="replace")
 
 
 def _ctx(provider: Optional[str]):
@@ -30,6 +52,7 @@ def _ctx(provider: Optional[str]):
 def sync(folder: Optional[Path] = typer.Option(None, help="Sync PDFs from this local folder"),
          drive: bool = typer.Option(False, help="Sync the Google Drive folders in INTEGRALDB_DRIVE_FOLDERS"),
          retry_failed: bool = typer.Option(False, help="Retry documents that failed too often"),
+         allow_empty: bool = typer.Option(False, help="If the source lists no PDFs, remove all its documents"),
          limit: Optional[int] = typer.Option(None, help="Process at most this many new/changed files"),
          provider: Optional[str] = ProviderOpt) -> None:
     """Add new and changed documents, remove deleted ones."""
@@ -37,10 +60,12 @@ def sync(folder: Optional[Path] = typer.Option(None, help="Sync PDFs from this l
         raise typer.BadParameter("give exactly one of --folder PATH or --drive")
     s, store, prov = _ctx(provider)
     src = FolderSource(folder) if folder else DriveSource(s.google_service_account_file, s.drive_folder_map())
-    rep = run_sync(store, prov, src, s, retry_failed=retry_failed, limit=limit, progress=typer.echo)
+    rep = run_sync(store, prov, src, s, retry_failed=retry_failed, allow_empty=allow_empty, limit=limit, progress=typer.echo)
     typer.echo(f"sync: {rep.summary()}")
     for name, err in rep.failed.items():
         typer.secho(f"  failed {name}: {err}", fg="red")
+    for name, note in rep.notes.items():
+        typer.secho(f"  {name}: {note}", fg="yellow")
     for name in rep.needs_ocr:
         typer.secho(f"  {name}: no text layer (scanned); OCR it first to make it searchable", fg="yellow")
 
@@ -49,13 +74,13 @@ def sync(folder: Optional[Path] = typer.Option(None, help="Sync PDFs from this l
 def ask(question: str, provider: Optional[str] = ProviderOpt) -> None:
     """Ask a sourcing question."""
     _, store, prov = _ctx(provider)
-    a = __import__("integraldb.qa", fromlist=["ask"]).ask(store, prov, question)
+    a = answer_question(store, prov, question)
     typer.echo(a.text)
     if a.price_note:
         typer.secho(f"note: {a.price_note}", fg="yellow")
-    if not a.grounded:
-        typer.secho("warning: this answer does not cite the documents correctly; check the sources", fg="yellow")
-    for src in a.cited:
+    if a.warning:
+        typer.secho(f"warning: {a.warning}", fg="yellow")
+    for src in a.cited or (a.sources if a.warning else []):
         typer.echo(f"  [{src.label}] {src.file} p.{src.page}")
 
 
@@ -69,8 +94,8 @@ def status() -> None:
     for k, v in st.items():
         typer.echo(f"  {k}: {v}")
     for d in store.documents():
-        if d["status"] != "ok" or d["error"]:
-            typer.echo(f"  [{d['status']}] {d['name']}: {d['error'] or 'no text layer (scanned)'}")
+        if why := attention(d):
+            typer.echo(f"  [{d['status']}] {d['name']}: {why}")
 
 
 @app.command()
@@ -97,8 +122,12 @@ def evaluate(provider: str = typer.Option("fake", "--provider", "-p")) -> None:
     data = Path(f"data/eval-{provider}")
     os.environ["INTEGRALDB_DATA_DIR"] = str(data)
     docs = make_demo_docs(data / "docs")
+    # always a fresh index: the point is to measure extraction with the current models
+    Settings().db_path.unlink(missing_ok=True)
     s, store, prov = _ctx(provider)
-    run_sync(store, prov, FolderSource(docs), s)
+    rep = run_sync(store, prov, FolderSource(docs), s, progress=typer.echo)
+    for name, err in rep.failed.items():
+        typer.secho(f"  failed {name}: {err}", fg="red")
     results = run_eval(store, prov)
     for r in results:
         mark = "PASS" if r.passed else "FAIL"
@@ -110,14 +139,9 @@ def evaluate(provider: str = typer.Option("fake", "--provider", "-p")) -> None:
 
 
 @app.command()
-def reindex(provider: Optional[str] = ProviderOpt) -> None:
-    """Forget all extracted content so the next sync rebuilds it (e.g. after changing embedding model)."""
-    s = Settings()
-    store = Store(s.db_path)
-    with store.db:
-        store.db.execute("DELETE FROM documents")
-        store.db.execute("DELETE FROM suppliers")
-        store.db.execute("DELETE FROM meta WHERE k='embedding_model'")
+def reindex() -> None:
+    """Forget all extracted content so the next sync rebuilds it (e.g. after changing a model)."""
+    Store(Settings().db_path).clear()
     typer.echo("cleared; run `integraldb sync` again")
 
 

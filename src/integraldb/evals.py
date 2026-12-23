@@ -1,6 +1,6 @@
 """A small, honest eval: questions over the synthetic demo documents with the expected facts and the
 documents they must be cited from. Run it with the fake provider to test retrieval and citations
-offline, and with OpenAI to measure the real extraction + answer quality."""
+offline, and with Ollama to measure the real extraction + answer quality."""
 
 from __future__ import annotations
 
@@ -19,7 +19,7 @@ class CaseResult:
     question: str
     retrieved: bool     # an expected document is among the evidence given to the model
     answered: bool      # every expected fact is in the answer (or "not found" when that is expected)
-    cited: bool         # the answer cites an expected document, and no citation is invented
+    cited: bool         # the answer cites an expected document, and every citation and number in it checks out
     answer: str
 
     @property
@@ -36,13 +36,13 @@ def run_eval(store: Store, provider: Provider, cases: list[dict] | None = None) 
     for c in cases or load_cases():
         a = ask(store, provider, c["question"])
         if c.get("expect_not_found"):
-            ok = not a.found or not a.sources
+            ok = not a.found
             out.append(CaseResult(c["id"], c["question"], True, ok, not a.invalid_citations, a.text))
             continue
         files = set(c["sources"])
         retrieved = any(s.file in files for s in a.sources)
         answered = all(e.lower() in a.text.lower() for e in c["expect"])
-        cited = any(s.file in files for s in a.cited) and not a.invalid_citations
+        cited = any(s.file in files for s in a.cited) and a.grounded
         out.append(CaseResult(c["id"], c["question"], retrieved, answered, cited, a.text))
     return out
 
