@@ -67,7 +67,7 @@ $env:INTEGRALDB_DRIVE_FOLDERS = "pricing=<folder id>,specs=<folder id>"
 
 ## Turn a datasheet into a simulation part
 
-This needs no AI model. List the parts found in a PDF or a folder of PDFs, then export one:
+This needs no AI model. In the web app, choose **Datasheet to simulation** at the top and enter the path of a PDF. Or use the terminal: list the parts found in a PDF or a folder of PDFs, then export one:
 
 ```powershell
 .venv\Scripts\integraldb simready "D:\supplier-docs\gears.pdf"
@@ -153,7 +153,7 @@ Set these as environment variables, or as lines in a `.env` file (gitignored).
 .venv\Scripts\python -m pytest -q
 ```
 
-152 tests, with no network and no model.
+153 tests, with no network and no model.
 
 ## Good to know
 

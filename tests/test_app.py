@@ -64,3 +64,22 @@ def test_web_app(fake, docs):
 
 def test_web_text_is_shown_as_written():
     assert plain("$12 ![x](http://e/?q=1) <b>") == r"\$12 \!\[x\]\(http\://e/?q=1\) \<b\>"
+
+
+def test_web_datasheet_view(fake, tmp_path):
+    testing = pytest.importorskip("streamlit.testing.v1")
+    import streamlit as st
+
+    from integraldb.demo import make_demo_datasheet
+
+    st.cache_resource.clear()
+    sheet = make_demo_datasheet(tmp_path / "docs")
+    at = testing.AppTest.from_file(str(Path(integraldb.ollama.__file__).with_name("webapp.py")), default_timeout=60).run()
+    at.radio[0].set_value("Datasheet to simulation").run()
+    assert not at.exception and at.info
+    at.text_input(key="sheet").set_value(str(sheet)).run()
+    assert not at.exception and not at.error
+    assert any("<mujoco" in c.value for c in at.code)
+    at.text_input(key="sheet").set_value(str(tmp_path / "none.pdf")).run()
+    assert not at.exception and at.error
+    st.cache_resource.clear()

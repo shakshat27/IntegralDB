@@ -9,6 +9,7 @@ from integraldb.config import Settings
 from integraldb.ingest import sync
 from integraldb.providers import make_provider
 from integraldb.qa import ask
+from integraldb.simready import build, parts_in, read_datasheets
 from integraldb.sources import DriveSource, FolderSource
 from integraldb.store import Store, attention
 from integraldb.text import plain
@@ -72,6 +73,52 @@ with st.sidebar:
         run_sync(lambda: DriveSource(settings.google_service_account_file, settings.drive_folder_map()))
 
 st.title("IntegralDB")
+view = st.radio("View", ["Ask", "Datasheet to simulation"], horizontal=True, label_visibility="collapsed")
+
+
+def simulation_view() -> None:
+    st.caption("Turns a datasheet into a MuJoCo joint. No AI model is used, and unclear values are left out, never guessed.")
+    path = st.text_input("Datasheet PDF, or a folder of them", placeholder="D:/supplier-docs/gears.pdf", key="sheet")
+    if not path.strip():
+        st.info("For an example, run `integraldb demo` once and enter `data/demo-datasheet/nordic_gx_gear_units.pdf`.")
+        return
+    try:
+        sheets = read_datasheets(path.strip().strip('"'))
+    except Exception as exc:  # noqa: BLE001
+        st.error(plain(f"Could not read it: {exc}"))
+        return
+    choices = [(name, part) for name, (facts, _) in sheets.items() for part in parts_in(facts)]
+    if choices:
+        name, part = st.selectbox("Part", choices, format_func=lambda c: f"{c[1]}  ({c[0]})")
+        side = st.radio("The printed inertia is felt at the gearbox", ["input", "output"], horizontal=True)
+        sim = build(sheets[name][0], part, name, side)
+        left, right = st.columns(2)
+        with left:
+            st.subheader("What the datasheet says")
+            st.dataframe(pd.DataFrame([{"Value": k.replace("_", " "), "Printed": f.printed, "Page": f.page, "Line": f.line}
+                                       for k, f in sim.facts.items()]), hide_index=True, width="stretch")
+            for m in sim.missing:
+                st.warning(plain(f"Not printed: {m}"))
+            for n in sim.notes:
+                st.warning(plain(f"Check: {n}"))
+        with right:
+            st.subheader("What the simulator gets")
+            for d in sim.derived:
+                st.text(d)
+            st.download_button("Download MuJoCo file", sim.mjcf, file_name=f"{part}.xml", mime="application/xml")
+            st.code(sim.mjcf, language="xml")
+    else:
+        st.warning("No physical values were found in this datasheet.")
+    unused = [{"Document": n, "Page": p.page, "Line": p.line, "Why not": p.reason} for n, (_, ps) in sheets.items() for p in ps]
+    if unused:
+        st.subheader("Seen but not used")
+        st.dataframe(pd.DataFrame(unused), hide_index=True, width="stretch")
+
+
+if view != "Ask":
+    simulation_view()
+    st.stop()
+
 st.caption("Ask about supplier prices, quantities and specs. Every fact is cited to a document and page.")
 
 examples = ["Who sells the M8 x 30 hex bolt cheapest?", "What is the rated torque of the SD200 servo drive?",
