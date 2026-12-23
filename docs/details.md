@@ -56,7 +56,7 @@ It scores retrieval, answer and citation separately. The offline run passes 10/1
 ## Tests
 
 ```powershell
-.venv\Scripts\python -m pytest -q                   # 123 tests, about 25 s, no network and no model
+.venv\Scripts\python -m pytest -q                   # 152 tests, about 15 s, no network and no model
 ```
 
 They cover:

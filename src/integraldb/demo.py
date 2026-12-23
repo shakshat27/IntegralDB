@@ -113,3 +113,17 @@ def make_demo_docs(root: str | Path, seed: int = 7) -> Path:
                 ["Fingers are not included."])
     _scanned(root / "specs" / "old_relay_scan.pdf", root / "specs" / "_scan.png")
     return root
+
+
+def make_demo_datasheet(folder: str | Path) -> Path:
+    """An invented gear unit catalogue page for `integraldb simready`. Kept apart from the eval documents."""
+    path = Path(folder) / "nordic_gx_gear_units.pdf"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    _spec_sheet(path, NORDIC, "GX series",
+                "Precision gear units. Invented values for the demo.",
+                [],
+                ["Model  |  GX-14  |  GX-17", "Gear ratio  |  50  |  100", "Rated torque [Nm]  |  5.4  |  16",
+                 "Peak torque [Nm]  |  18  |  54", "Moment of inertia [kg.cm^2]  |  0.033  |  0.079",
+                 "Starting torque [Nm]  |  0.4  |  0.9", "Weight [kg]  |  0.51  |  0.72",
+                 "Outer diameter [mm]  |  73  |  79", "Overall length [mm]  |  52  |  56"])
+    return path

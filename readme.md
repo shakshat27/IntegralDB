@@ -65,6 +65,24 @@ $env:INTEGRALDB_DRIVE_FOLDERS = "pricing=<folder id>,specs=<folder id>"
 .venv\Scripts\integraldb sync --drive
 ```
 
+## Turn a datasheet into a simulation part
+
+This needs no AI model. List the parts found in a PDF or a folder of PDFs, then export one:
+
+```powershell
+.venv\Scripts\integraldb simready "D:\supplier-docs\gears.pdf"
+.venv\Scripts\integraldb simready "D:\supplier-docs\gears.pdf" --part GX-17
+```
+
+You get a [MuJoCo](https://mujoco.org) joint (`GX-17.xml`) and a file with the page and printed line behind every number, both in `data\simready`. Values that are unclear are listed and left out, never guessed. `integraldb demo` makes a sample datasheet to try it on.
+
+To open the result in the MuJoCo viewer:
+
+```powershell
+.venv\Scripts\pip install -e ".[sim]"
+.venv\Scripts\python -m mujoco.viewer --mjcf=data/simready/GX-17.xml
+```
+
 ## Start it again later
 
 Open a terminal in the `IntegralDB` folder. Nothing needs installing again.
@@ -108,6 +126,7 @@ Put `.venv\Scripts\` in front of `integraldb` commands, for example `.venv\Scrip
 | `integraldb ask "..."` | ask from the terminal |
 | `integraldb sync` | add new and changed documents, remove deleted ones |
 | `integraldb status` | what is indexed, what failed and why, what needs OCR |
+| `integraldb simready` | turn a datasheet into a simulation part |
 | `integraldb reindex` | clear the index so the next sync rebuilds it |
 | `integraldb demo` | build the demo documents |
 | `integraldb eval` | run the 10-question check |
@@ -134,7 +153,7 @@ Set these as environment variables, or as lines in a `.env` file (gitignored).
 .venv\Scripts\python -m pytest -q
 ```
 
-123 tests, with no network and no model.
+152 tests, with no network and no model.
 
 ## Good to know
 
@@ -143,6 +162,6 @@ Set these as environment variables, or as lines in a `.env` file (gitignored).
 - **Your documents stay on this machine** by default: they live in `data/` (gitignored), and text goes only to the Ollama server you set.
 - **The web app has no login.** It only listens on this computer; don't expose it to a network.
 
-How it works, the design decisions and the eval: [docs/details.md](docs/details.md).
+What changed recently: [CHANGELOG.md](CHANGELOG.md). How it works, the design decisions and the eval: [docs/details.md](docs/details.md).
 
 MIT licence.

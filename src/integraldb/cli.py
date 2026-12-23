@@ -102,7 +102,7 @@ def status() -> None:
 def demo(provider: str = typer.Option("fake", "--provider", "-p"),
          docs: Path = typer.Option(Path("data/demo-docs"), help="Where to write the synthetic PDFs")) -> None:
     """Write synthetic supplier PDFs and index them (free with the default fake provider)."""
-    from .demo import make_demo_docs
+    from .demo import make_demo_datasheet, make_demo_docs
 
     # always its own database: synthetic suppliers must never land in a real one
     os.environ["INTEGRALDB_DATA_DIR"] = f"data/demo-{provider}"
@@ -110,6 +110,8 @@ def demo(provider: str = typer.Option("fake", "--provider", "-p"),
     s, store, prov = _ctx(provider)
     rep = run_sync(store, prov, FolderSource(docs), s, progress=typer.echo)
     typer.echo(f"demo indexed into {s.db_path}: {rep.summary()}")
+    sheet = make_demo_datasheet("data/demo-datasheet")
+    typer.echo(f'try:  integraldb simready {sheet} --part GX-17')
     typer.echo(f'try:  $env:INTEGRALDB_DATA_DIR="{s.data_dir}"; integraldb ask "Who sells the M8 x 30 hex bolt cheapest?" -p {provider}')
 
 
@@ -136,6 +138,41 @@ def evaluate(provider: str = typer.Option("fake", "--provider", "-p")) -> None:
             typer.echo("     " + r.answer.replace("\n", "\n     "))
     typer.echo(summary(results))
     raise typer.Exit(0 if all(r.passed for r in results) else 1)
+
+
+@app.command()
+def simready(source: Path = typer.Argument(..., help="A datasheet PDF, or a folder of them"),
+             part: Optional[str] = typer.Option(None, help="Model name as printed; leave out to list what was found"),
+             out: Path = typer.Option(Path("data/simready"), help="Where to write the simulation file and its sources"),
+             inertia_side: str = typer.Option("input", help="input or output: where the printed inertia is felt"),
+             ) -> None:
+    """Turn a datasheet into a MuJoCo joint in which every number is cited to its page (no model needed)."""
+    from .simready import build, parts_in, read_datasheets, write
+
+    if inertia_side not in ("input", "output"):
+        raise typer.BadParameter("--inertia-side must be input or output")
+    found = False
+    for name, (facts, problems) in read_datasheets(source).items():
+        for p in parts_in(facts):
+            if part and p.casefold() != part.casefold():
+                continue
+            found = True
+            sim = build(facts, p, name, inertia_side)
+            if not part:
+                typer.echo(f"{p}  ({name}): {', '.join(sim.facts)}")
+                continue
+            x, j = write(sim, out)
+            typer.echo(f"wrote {x} and {j}")
+            for line in sim.derived:
+                typer.echo(f"  {line}")
+            for m in sim.missing:
+                typer.secho(f"  not printed: {m}", fg="yellow")
+            for n in sim.notes:
+                typer.secho(f"  check: {n}", fg="yellow")
+        for pr in problems:
+            typer.secho(f"  not used, {name} p.{pr.page}: {pr.line!r} ({pr.reason})", fg="yellow")
+    if not found:
+        raise ValueError(f"no physical values found for {part!r}" if part else "no parts with physical values found")
 
 
 @app.command()
